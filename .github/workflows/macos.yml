@@ -5,9 +5,16 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -34,4 +41,11 @@ jobs:
           echo keep > "$tmp/waltopd-samples.csv"
           if ./tools/waltopd --log-file "$tmp/waltopd.log"; then exit 1; fi
           grep -F 'tablet not found' "$tmp/waltopd.log"
+          grep -x keep "$tmp/waltopd-samples.csv"
+          mkdir "$tmp/directory"
+          if ./tools/waltopd --log-file "$tmp/directory"; then exit 1; fi
+          test -d "$tmp/directory"
+          ln -s "$tmp/waltopd-samples.csv" "$tmp/link"
+          if ./tools/waltopd --log-file "$tmp/link"; then exit 1; fi
+          test -L "$tmp/link"
           grep -x keep "$tmp/waltopd-samples.csv"

@@ -20,7 +20,7 @@ if [[ ! -x ./waltopd || waltopd.swift -nt ./waltopd ]]; then
 fi
 
 # Check this invocation's stderr so a stale log cannot signal readiness.
-startup="$(mktemp -t waltop-start)"
+startup="$(mktemp "${TMPDIR:-/tmp}/waltop-start.XXXXXX")"
 ./waltopd 2>"$startup" &
 pen_pid=$!
 cleanup() {

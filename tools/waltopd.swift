@@ -378,21 +378,23 @@ guard flock(lockFd, LOCK_EX | LOCK_NB) == 0 else {
     exit(1)
 }
 
-// Rotate the previous run so the log always describes the current session.
-try? FileManager.default.removeItem(atPath: logPath + ".1")
-try? FileManager.default.moveItem(atPath: logPath, toPath: logPath + ".1")
-if wantCSV { try? FileManager.default.removeItem(atPath: csvPath) }
-
-// FileHandle(forWritingAtPath:) does NOT create the file, and we just rotated
-// the previous log away, so make sure both files exist first.
-FileManager.default.createFile(atPath: logPath, contents: Data())
-if wantCSV { FileManager.default.createFile(atPath: csvPath, contents: Data()) }
-
-guard let logHandle = FileHandle(forWritingAtPath: logPath) else {
-    FileHandle.standardError.write("cannot open \(logPath) for writing\n".data(using: .utf8)!)
-    exit(1)
+// Rotate only regular files. Never recursively remove a directory supplied as
+// --log-file or follow a link when creating a diagnostic file.
+func newLog(_ path: String) -> FileHandle {
+    var info = stat()
+    if lstat(path, &info) == 0 {
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            FileHandle.standardError.write("not a regular file: \(path)\n".data(using: .utf8)!)
+            exit(1)
+        }
+        guard rename(path, path + ".1") == 0 else { perror("cannot rotate \(path)"); exit(1) }
+    }
+    let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { perror("cannot create \(path)"); exit(1) }
+    return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 }
-let csvHandle: FileHandle? = wantCSV ? FileHandle(forWritingAtPath: csvPath) : nil
+let logHandle = newLog(logPath)
+let csvHandle = wantCSV ? newLog(csvPath) : nil
 csvHandle?.write("timestamp,mode,x,y,pressure_raw,pressure_norm,tip\n".data(using: .utf8)!)
 Shim.shared.logHandle = logHandle
 Shim.shared.csvHandle = csvHandle

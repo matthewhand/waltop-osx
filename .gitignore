@@ -10,6 +10,7 @@ tools/ModeSweep
 *.log
 *.log.1
 *.csv
+*.csv.1
 *.lock
 
 # macOS

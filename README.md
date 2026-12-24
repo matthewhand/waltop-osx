@@ -173,6 +173,7 @@ remove it with `launchctl unsetenv QT_MAC_TABLET_IGNORE_BUTTON_MAPPING`.
 | `waltopd-samples.csv` | With `--csv`, record `timestamp,mode,x,y,pressure_raw,pressure_norm,tip` up to 60 times per second. |
 
 The launcher writes logs inside `tools/`. Manual runs use the current directory unless you set `--log-file`. Both `--debug` and `--csv` can record drawing coordinates. Review any log before sharing it.
+Each new log retains the previous file with a `.1` suffix. With CSV logging off, existing CSV files are left alone.
 
 ---
 
