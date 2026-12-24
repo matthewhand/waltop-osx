@@ -153,7 +153,7 @@ if watch {
         logline("VERDICT: PRESSURE IS WORKING in '\(requested)' mode — macOS is receiving it!")
         logline("         No kext needed. Remember to check whether position/buttons are still correct.")
     } else {
-        logline("VERDICT: pressure still 0.0000 — mode '\(requested)' does not fix it; kext required.")
+        logline("VERDICT: pressure stayed at zero in mode '\(requested)'. Try the waltopd userspace shim.")
     }
     logline("===========================================================")
 }

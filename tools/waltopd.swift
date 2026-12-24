@@ -530,7 +530,7 @@ guard let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice>, !devi
 for d in devices { bindElements(d) }
 
 if openResult != kIOReturnSuccess {
-    logline("[err] open failed (\(openResult)). Another app may hold the tablet — quit it (pkill -x krita).")
+    logline("[err] open failed (\(openResult)). Check permissions and save and quit any app holding the tablet.")
     exit(1)
 }
 Shim.shared.modeName = seize ? "seize" : "noseize"
