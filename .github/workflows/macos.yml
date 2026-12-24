@@ -1,0 +1,37 @@
+name: macOS checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Krita launcher
+        run: |
+          bash -n kritadraw.sh
+          bash tests/launcher.sh
+      - name: Compile the bridge and diagnostic tools
+        run: |
+          for file in tools/*.swift; do
+            swiftc -O -o "${file%.swift}" "$file"
+          done
+      - name: Check HID usage matching and tablet event encoding
+        run: |
+          ./tools/waltopd --selftest
+          ./tools/waltopd --help
+          test ! -e waltopd-samples.csv
+          test ! -e waltopd.log
+      - name: Check startup with no tablet
+        run: |
+          tmp="$(mktemp -d)"
+          echo keep > "$tmp/waltopd-samples.csv"
+          if ./tools/waltopd --log-file "$tmp/waltopd.log"; then exit 1; fi
+          grep -F 'tablet not found' "$tmp/waltopd.log"
+          grep -x keep "$tmp/waltopd-samples.csv"

@@ -8,17 +8,11 @@
 // ----------------------------------------------------------------------------
 // THE PROBLEM
 //
-// This tablet's firmware mislabels its tip-pressure field in the HID report
-// descriptor: it declares Digitizer usage 0x30 ("X") where it should declare
-// 0x33 ("Pressure"). macOS honours the declared usage, so the pen's position and
-// buttons arrive normally but pressure is reported to every application as
-// exactly 0.0. The real 0-1023 value IS present in the USB reports; it is
-// discarded during HID parsing.
+// On the tested Mac, position and buttons reached applications but pressure
+// stayed flat. IOKit exposes the actual 0-1023 tip pressure on Digitizers
+// usage 0x30. The reason the application sees zero has not been isolated.
 //
-// A kernel extension could rewrite the descriptor, but that needs SIP disabled
-// and reduced security on the host. This shim does the same job in userspace:
-//
-//   1. seize the device so the OS stops mis-reporting it,
+//   1. seize the device to avoid interleaving two streams,
 //   2. read the raw pressure element ourselves,
 //   3. republish the data as correctly-formed CoreGraphics tablet events.
 //
@@ -44,20 +38,18 @@
 //   ./waltopd --selftest        run the built-in event-encoding tests, then exit
 //   ./waltopd                   run the shim (seizes the tablet), logs to ./waltopd.log
 //   ./waltopd --no-seize        debug: do NOT seize (broken events interleave)
-//   ./waltopd --no-csv          skip the per-sample CSV
+//   ./waltopd --csv             opt in to logging position and pressure
 //   ./waltopd --log-file PATH   write the log somewhere else
 //   ./waltopd --debug           log every raw HID event
 //
 //   Stop with Ctrl-C or `pkill -x waltopd`.
 //
 // Suggested launch for Krita (see kritadraw.sh):
-//   pkill -x krita; ./waltopd &
-//   launchctl setenv QT_MAC_TABLET_IGNORE_BUTTON_MAPPING 1
-//   open -a Krita
+//   Save and quit Krita, then run ./kritadraw.sh from the repo root.
 //
 // OUTPUT
 //   waltopd.log          log incl. per-stroke summaries and 5s stats
-//   waltopd-samples.csv  timestamped x,y,pressure samples for analysis
+//   waltopd-samples.csv  timestamped x,y,pressure samples, only with --csv
 
 import Cocoa
 import IOKit.hid
@@ -75,10 +67,15 @@ let UP_DESKTOP:   UInt32 = 0x01
 let USAGE_X: UInt32 = 0x30
 let USAGE_Y: UInt32 = 0x31
 let USAGE_IN_RANGE: UInt32 = 0x32
-let USAGE_PRESSURE: UInt32 = 0x33
+let USAGE_PRESSURE: UInt32 = 0x30  // Page 0x0D. X is 0x30 on page 0x01.
 let USAGE_TIP_SWITCH: UInt32 = 0x42
 let USAGE_BARREL_SWITCH: UInt32 = 0x44
-let USAGE_SECONDARY_BARREL: UInt32 = 0x45
+let USAGE_ERASER: UInt32 = 0x45
+let USAGE_SECONDARY_BARREL: UInt32 = 0x5A
+
+func isTipPressure(page: UInt32, usage: UInt32) -> Bool {
+    page == UP_DIGITIZER && usage == USAGE_PRESSURE
+}
 
 // Tablet active area and pressure resolution as declared by the device.
 let TABLET_MAX_X: Double = 10000
@@ -113,7 +110,7 @@ func usage() {
       --list            list HID devices with vendor/product IDs, then exit
       --selftest        run the built-in event-encoding tests, then exit
       --no-seize        do not seize the device (debug; events will interleave)
-      --no-csv          do not write waltopd-samples.csv
+      --csv             record pen coordinates and pressure in waltopd-samples.csv
       --log-file PATH   write the log to PATH (default ./waltopd.log)
       --debug           log every raw HID event
       --help            show this message
@@ -124,7 +121,7 @@ func usage() {
 if args.contains("--help") || args.contains("-h") { usage(); exit(0) }
 
 let seize   = !args.contains("--no-seize")
-let wantCSV = !args.contains("--no-csv")
+let wantCSV = args.contains("--csv") && !args.contains("--no-csv")
 
 // --------------------------------------------------------------- singleton
 // All mutable state lives in a singleton: the HID value callback is a C
@@ -272,6 +269,10 @@ func runSelftest() -> Bool {
         report(name, abs(got - expected) < 0.0001, "\(expected)", "\(got)")
     }
 
+    report("Digitizers 0x30 is tip pressure", isTipPressure(page: 0x0D, usage: 0x30), "true", "false")
+    report("Generic Desktop X is not pressure", !isTipPressure(page: 0x01, usage: 0x30), "false", "true")
+    report("Digitizers Touch is not pressure", !isTipPressure(page: 0x0D, usage: 0x33), "false", "true")
+
     let enter = makeProximity(true)
     checkI("proximity enter sets EnterProximity=1", enter.getIntegerValueField(Field.proximityEnter), 1)
     checkI("proximity enter sets DeviceID (field 31, not 24)", enter.getIntegerValueField(Field.proximityDeviceID), DEVICE_ID)
@@ -353,14 +354,34 @@ if args.contains("--selftest") { exit(runSelftest() ? 0 : 1) }
 // ---------------------------------------------------------------- logging
 
 var logPath = FileManager.default.currentDirectoryPath + "/waltopd.log"
-if let i = args.firstIndex(of: "--log-file"), i + 1 < args.count { logPath = args[i + 1] }
+if let i = args.firstIndex(of: "--log-file") {
+    guard i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") else {
+        usage()
+        exit(2)
+    }
+    logPath = URL(fileURLWithPath: args[i + 1]).standardizedFileURL.path
+}
 let logDir = (logPath as NSString).deletingLastPathComponent
 let csvPath = logDir + "/waltopd-samples.csv"
+
+// Lock before touching logs. A second launch must not rotate the running log.
+// The OS releases the lock even when the process exits unexpectedly.
+let lockPath = logDir + "/waltopd.lock"
+guard logPath != lockPath, logPath != csvPath else {
+    FileHandle.standardError.write("choose a different --log-file path\n".data(using: .utf8)!)
+    exit(2)
+}
+let lockFd = Darwin.open(lockPath, O_CREAT | O_WRONLY | O_NOFOLLOW, 0o600)
+guard lockFd >= 0 else { perror("cannot open waltopd.lock"); exit(1) }
+guard flock(lockFd, LOCK_EX | LOCK_NB) == 0 else {
+    FileHandle.standardError.write("another waltopd is already running in this directory\n".data(using: .utf8)!)
+    exit(1)
+}
 
 // Rotate the previous run so the log always describes the current session.
 try? FileManager.default.removeItem(atPath: logPath + ".1")
 try? FileManager.default.moveItem(atPath: logPath, toPath: logPath + ".1")
-try? FileManager.default.removeItem(atPath: csvPath)
+if wantCSV { try? FileManager.default.removeItem(atPath: csvPath) }
 
 // FileHandle(forWritingAtPath:) does NOT create the file, and we just rotated
 // the previous log away, so make sure both files exist first.
@@ -375,18 +396,6 @@ let csvHandle: FileHandle? = wantCSV ? FileHandle(forWritingAtPath: csvPath) : n
 csvHandle?.write("timestamp,mode,x,y,pressure_raw,pressure_norm,tip\n".data(using: .utf8)!)
 Shim.shared.logHandle = logHandle
 Shim.shared.csvHandle = csvHandle
-
-// ---------------------------------------------------------- single instance
-// A previous run may still hold the device under seize, which makes this run's
-// seize fail with a bare IOKit code. Detect that up front and say so plainly.
-let lockPath = logDir + "/waltopd.lock"
-if let existing = try? String(contentsOfFile: lockPath, encoding: .utf8),
-   let pid = Int(existing.trimmingCharacters(in: .whitespacesAndNewlines)),
-   pid != Int(getpid()), kill(pid_t(pid), 0) == 0 {
-    logline("[err] another waltopd is already running (pid \(pid)) and is holding the tablet.\n[err] stop it first:  pkill -x waltopd")
-    exit(1)
-}
-try? String(getpid()).write(toFile: lockPath, atomically: true, encoding: .utf8)
 
 // ------------------------------------------------------------- HID binding
 
@@ -404,17 +413,16 @@ func bindElements(_ device: IOHIDDevice) {
         let usage = IOHIDElementGetUsage(el)
         let cookie = IOHIDElementGetCookie(el)
 
-        // X/Y live on the Generic Desktop page, so there is deliberately no page
-        // guard here. The device also declares a mouse collection with its own
-        // X/Y, which we must not pick up.
+        // Ignore X/Y from the separate mouse collection.
         if page == UP_DESKTOP && usage == USAGE_X && parentIsDigitizer(el) { s.cookieX = cookie }
         else if page == UP_DESKTOP && usage == USAGE_Y && parentIsDigitizer(el) { s.cookieY = cookie }
-        // This firmware mislabels pressure as Digitizer 0x30 ("X"). USAGE_PRESSURE
-        // is the correct label, kept for properly-behaved units.
-        else if page == UP_DIGITIZER && (usage == USAGE_PRESSURE || usage == USAGE_X) { s.cookiePressure = cookie }
+        else if isTipPressure(page: page, usage: usage) { s.cookiePressure = cookie }
         else if page == UP_DIGITIZER && usage == USAGE_TIP_SWITCH { s.cookieTip = cookie }
         else if page == UP_DIGITIZER && usage == USAGE_BARREL_SWITCH { s.cookieBarrel = cookie }
+        // Preserve this model's original mapping of its eraser bit to button 2.
+        // Prefer an actual secondary barrel switch if the device provides one.
         else if page == UP_DIGITIZER && usage == USAGE_SECONDARY_BARREL { s.cookieBarrel2 = cookie }
+        else if page == UP_DIGITIZER && usage == USAGE_ERASER && s.cookieBarrel2 == 0 { s.cookieBarrel2 = cookie }
         else if page == UP_DIGITIZER && usage == USAGE_IN_RANGE { s.cookieInRange = cookie }
     }
     logline("[hid] bound x=\(s.cookieX) y=\(s.cookieY) pressure=\(s.cookiePressure) tip=\(s.cookieTip) barrel=\(s.cookieBarrel) barrel2=\(s.cookieBarrel2) inRange=\(s.cookieInRange)")
@@ -445,7 +453,7 @@ let valueCallback: IOHIDValueCallback = { _, _, _, value in
         s.strokeStart = Date()
         s.strokePeak = 0
         s.strokeSamples = 0
-        logline("[stroke \(s.strokeCount)] START x=\(Int(s.curX)) y=\(Int(s.curY))")
+        logline("[stroke \(s.strokeCount)] START")
     } else if !s.curTip && s.strokeActive {
         s.endStroke("tip up")
     }
@@ -495,7 +503,7 @@ func pump() {
     makeEvent(norm).post(tap: .cghidEventTap)
     s.postedCount += 1
 
-    if now.timeIntervalSince(s.lastCsvSample) >= 1.0 / 60.0 {
+    if s.csvHandle != nil && now.timeIntervalSince(s.lastCsvSample) >= 1.0 / 60.0 {
         s.lastCsvSample = now
         csvRow(String(format: "%.3f,%@,%.0f,%.0f,%.0f,%.6f,%d",
                       now.timeIntervalSince1970, s.modeName, s.curX, s.curY, s.curPressure, norm, s.curTip ? 1 : 0))
@@ -533,7 +541,7 @@ logline("[log] \(logPath)")
 if wantCSV { logline("[log] \(csvPath)") }
 logline(seize
          ? "[ready] SEIZED the tablet — the OS no longer sees it directly; this shim republishes it."
-         : "[ready] NOT seized — broken device events will interleave with ours; pressure will be erratic.")
+         : "[ready] NOT seized — native and synthetic events may interleave.")
 logline("[ready] For Krita: launch with QT_MAC_TABLET_IGNORE_BUTTON_MAPPING=1 (see kritadraw.sh).")
 logline("")
 
@@ -548,11 +556,25 @@ Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
                    (s.eventCount == 0 || idle > 5) ? "  ** PEN IDLE **" : ""))
 }
 
-signal(SIGINT) { _ in
-    let s = Shim.shared
-    s.endStroke("interrupted")
-    logline("[exit] hid=\(s.eventCount) posted=\(s.postedCount) strokes=\(s.strokeCount) globalPeak=\(Int(s.globalPeak))")
-    exit(0)
+// Flush a final lift and proximity exit on the main queue, outside a signal handler.
+let signals = [SIGINT, SIGTERM].map { number -> DispatchSourceSignal in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler {
+        let s = Shim.shared
+        if s.proximityPosted {
+            s.curTip = false
+            s.curBarrel = false
+            s.curBarrel2 = false
+            makeEvent(0).post(tap: .cghidEventTap)
+            makeProximity(false).post(tap: .cghidEventTap)
+        }
+        s.endStroke("interrupted")
+        logline("[exit] hid=\(s.eventCount) posted=\(s.postedCount) strokes=\(s.strokeCount) globalPeak=\(Int(s.globalPeak))")
+        exit(0)
+    }
+    source.resume()
+    return source
 }
 
-RunLoop.main.run()
+withExtendedLifetime(signals) { RunLoop.main.run() }

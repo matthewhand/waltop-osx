@@ -1,38 +1,48 @@
 #!/bin/bash
-# Launch the WALTOP userspace pressure shim and Krita in the correct order.
-#
-#   ./kritadraw.sh
-#
-# Order matters: waltopd must be running, and QT_MAC_TABLET_IGNORE_BUTTON_MAPPING
-# must be set, BEFORE Krita starts. Launching from the Krita binary directly does
-# not give it a proper app context and will appear not to work.
+# Keep the pen process and the Qt setting scoped to this Krita session.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SHIM="$DIR/tools/waltopd"
+cd "$DIR/tools"
 
-if [[ ! -x "$SHIM" ]]; then
-    echo "waltopd not built; building (this takes a moment)..."
-    ( cd "$DIR/tools" && swiftc -O -o waltopd waltopd.swift )
+if pgrep -ix krita >/dev/null; then
+    echo "Krita is already open. Save your drawings and quit it before using this launcher." >&2
+    exit 1
+fi
+if pgrep -x waltopd >/dev/null; then
+    echo "waltopd is already running. Stop it first or launch Krita with open --env QT_MAC_TABLET_IGNORE_BUTTON_MAPPING=1 -a Krita." >&2
+    exit 1
 fi
 
-echo "Stopping any running Krita and waltopd..."
-pkill -x krita 2>/dev/null || true
-pkill -x waltopd 2>/dev/null || true
-sleep 1
+if [[ ! -x ./waltopd || waltopd.swift -nt ./waltopd ]]; then
+    echo "Building waltopd..."
+    swiftc -O -o waltopd waltopd.swift
+fi
 
-echo "Starting waltopd (logs to $DIR/tools/waltopd.log)..."
-( cd "$DIR/tools" && exec ./waltopd ) &
-sleep 1
+# Check this invocation's stderr so a stale log cannot signal readiness.
+startup="$(mktemp -t waltop-start)"
+./waltopd 2>"$startup" &
+pen_pid=$!
+cleanup() {
+    kill -TERM "$pen_pid" 2>/dev/null || true
+    wait "$pen_pid" 2>/dev/null || true
+    rm -f -- "$startup"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-launchctl setenv QT_MAC_TABLET_IGNORE_BUTTON_MAPPING 1
-open -a Krita
-
-echo
-echo "Krita started with the pressure shim running."
-echo "Draw something. Pressure should vary stroke width."
-echo
-echo "To undo the environment variable later:"
-echo "  launchctl unsetenv QT_MAC_TABLET_IGNORE_BUTTON_MAPPING"
-echo "To stop the shim:"
-echo "  pkill -x waltopd"
+for ((i=0; i<100; i++)); do
+    if ! kill -0 "$pen_pid" 2>/dev/null; then
+        cat "$startup" >&2
+        exit 1
+    fi
+    if grep -Fq '[ready] SEIZED' "$startup"; then
+        echo "Pen ready. Leave this terminal open. Quit Krita to stop this session."
+        open -W --env QT_MAC_TABLET_IGNORE_BUTTON_MAPPING=1 -a Krita
+        exit 0
+    fi
+    sleep 0.1
+done
+echo "Timed out waiting for the tablet. Check tools/waltopd.log and macOS permissions." >&2
+cat "$startup" >&2
+exit 1

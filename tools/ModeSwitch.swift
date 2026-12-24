@@ -4,7 +4,7 @@
 // between its input modes, then measures whether macOS now delivers pressure.
 //
 // Modes are selected by a 3-byte feature report (from drivers/hid/hid-waltop.c):
-//     02 16 00   default   — HID-compatible, but pressure is mislabelled
+//     02 16 00   default   — default HID reports
 //     02 16 01   tablet    — proprietary protocol, true resolution
 //     02 16 02   ink       — purpose unknown
 //

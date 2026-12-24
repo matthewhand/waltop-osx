@@ -2,17 +2,18 @@
 
 **Pen pressure for the WALTOP Slim Tablet 12.1" (`172f:0031`) on macOS — in userspace, no kext, no SIP changes.**
 
-The tablet is mislabelled by its own firmware. macOS therefore delivers position and
-buttons but reports pressure as flat `0.0`, so every stroke is uniform and pressure
-controls do nothing. `waltopd` reads the raw pressure the firmware *does* send and
-republishes it as proper CoreGraphics tablet events.
+[Windows 11 version and downloads](https://github.com/matthewhand/waltop-win11)
+
+On the tested Mac, the tablet delivered position and buttons but applications
+received flat pressure. `waltopd` reads the pressure through IOKit and republishes
+it with the rest of the pen state as CoreGraphics tablet events.
 
 **Status: working.** Verified drawing with pressure in Krita on one machine — see
 [Testing scope](#testing-scope). No kernel extension involved.
 
-> **Compatibility:** Tested only on an Intel Mac (macOS 14). Apple Silicon (M1 and
-> later) is untested; nothing in the code is known to be Intel-specific, but it has
-> not been built or run there.
+> **Compatibility** — Hands-on testing covered one Intel Mac with macOS 14.
+> The automated checks build the Swift tools and test event encoding without
+> hardware. Drawing with a physical tablet on Apple Silicon remains unverified.
 
 ---
 
@@ -58,21 +59,18 @@ they are used for identification only and will be removed on request. See
 
 ## The problem, in two parts
 
-### 1. The firmware mislabels pressure
+### 1. Pressure reaches IOKit but applications report zero
 
-The HID report descriptor declares the tip-pressure field with the **wrong usage ID**:
+The tested device exposes a pressure element with range 0–1023 on Digitizers
+page `0x0D`, usage `0x30`. This is the standard **Tip Pressure** usage. The same
+number means X on Generic Desktop page `0x01`. Digitizers usage `0x33` means
+Touch. See the [USB HID Usage Tables, section 16](https://usb.org/sites/default/files/hut1_2.pdf#page=162).
 
-```
-cookie=34   page=0x0D   usage=0x30   range=0..1023
-                ^^^^^^^^^^^   ^^^^^
-                Digitizer     0x30 = "X",  NOT 0x33 = "Pressure"
-```
+An earlier explanation confused the two usage pages. The precise reason why
+the native events had flat pressure remains unknown. The [Windows investigation](https://github.com/matthewhand/waltop-win11/blob/main/docs/protocol.md)
+also found unusual X/Y units, a separate descriptor field.
 
-The value is genuinely 0–1023 pressure, but it is labelled as a second X coordinate.
-macOS honours the declared usage, so it never populates the pressure field. The data
-is in every USB report and is simply discarded on the way up the stack.
-
-The hardware is fine. Captured straight from the USB endpoint during a real stroke:
+Here is the raw pressure series captured during a real stroke.
 
 ```
 635 → 651 → 664 → 675 → 683 → 690 → 697 → 701 → 704 → 707 → 710 → 712 → 713 → 714
@@ -81,7 +79,7 @@ The hardware is fine. Captured straight from the USB endpoint during a real stro
 
 A clean analog ramp, peak, and decay.
 
-### 2. Malformed proximity events made Krita dead
+### 2. Krita needs a matching proximity event
 
 Even with pressure available, a Qt application (Krita) registered **no tablet at all** —
 no pressure, no click, nothing. Qt registers a tablet device only when a proximity
@@ -96,10 +94,9 @@ Fixing `makeProximity()` (see the source) is what made drawing work at all.
 
 ## The fix: `waltopd`
 
-A single-file Swift program that does, in userspace, what a kext would have to do in
-the kernel:
+The single-file Swift program runs in userspace.
 
-1. **Seizes** the device (`kIOHIDOptionsTypeSeizeDevice`) so the OS stops mis-reporting it.
+1. **Seizes** the device (`kIOHIDOptionsTypeSeizeDevice`) to prevent duplicate native events.
 2. **Reads the raw HID elements** — X, Y, pressure, tip, barrel, in-range — itself.
 3. **Republishes** them as correctly-formed CoreGraphics tablet events (a proximity
    *enter*, then a stream of `tabletPointer` events carrying real pressure and the tip
@@ -124,8 +121,9 @@ missing):
 
 ```sh
 git clone https://github.com/matthewhand/waltop-osx.git
-cd waltop-osx/tools
-swiftc -O -o waltopd waltopd.swift
+cd waltop-osx
+swiftc -O -o tools/waltopd tools/waltopd.swift
+./tools/waltopd --selftest
 ```
 
 This produces `tools/waltopd`: a single self-contained executable with no runtime
@@ -138,31 +136,22 @@ binary — see [.gitignore](.gitignore).)*
 
 ## Usage
 
-Run:
+Save and quit Krita first. From the repository root run
 
 ```sh
-./tools/waltopd                 # seizes the tablet, logs to ./waltopd.log
+./kritadraw.sh
 ```
 
-Launch Krita correctly, in one command (this is what `kritadraw.sh` does):
+The launcher builds the shim when needed, waits for it to acquire the tablet,
+then starts Krita with `QT_MAC_TABLET_IGNORE_BUTTON_MAPPING=1` for this launch
+only. Leave the terminal open. Quitting Krita or pressing Ctrl-C stops the
+shim started by this launcher. It refuses to terminate an existing session.
 
-```sh
-pkill -x krita
-./tools/waltopd &
-launchctl setenv QT_MAC_TABLET_IGNORE_BUTTON_MAPPING 1
-open -a Krita
-```
-
-Undo the environment variable when you are finished:
-
-```sh
-launchctl unsetenv QT_MAC_TABLET_IGNORE_BUTTON_MAPPING
-```
-
-Order matters: start `waltopd` **before** Krita, and set the env var **before**
-`open -a Krita`. If you miss either, it silently falls back to no pressure.
-
-Stop the shim with `Ctrl-C` or `pkill -x waltopd`.
+For a manual launch, run `./tools/waltopd` in the foreground. Once the log
+says `[ready] SEIZED`, use a second terminal to run
+`open --env QT_MAC_TABLET_IGNORE_BUTTON_MAPPING=1 -a Krita`. Stop the shim
+with Ctrl-C. If you used the old launcher's session-wide setting, you can
+remove it with `launchctl unsetenv QT_MAC_TABLET_IGNORE_BUTTON_MAPPING`.
 
 ### Options
 
@@ -171,7 +160,7 @@ Stop the shim with `Ctrl-C` or `pkill -x waltopd`.
 | `--list` | List attached HID devices with vendor/product IDs, then exit |
 | `--selftest` | Run the built-in event-encoding regression tests, then exit |
 | `--no-seize` | Do not seize the device (debug; broken events interleave) |
-| `--no-csv` | Skip `waltopd-samples.csv` |
+| `--csv` | Record position and pressure samples. Off by default. The older `--no-csv` flag is still accepted. |
 | `--log-file PATH` | Write the log to `PATH` (default `./waltopd.log`) |
 | `--debug` | Log every raw HID event |
 | `--help` | Show usage |
@@ -181,15 +170,16 @@ Stop the shim with `Ctrl-C` or `pkill -x waltopd`.
 | File | Contents |
 |---|---|
 | `waltopd.log` | Per-stroke summaries, 5-second stats, readiness checks |
-| `waltopd-samples.csv` | `timestamp,x,y,pressure_raw,pressure_norm,tip` at 60 Hz |
+| `waltopd-samples.csv` | With `--csv`, record `timestamp,mode,x,y,pressure_raw,pressure_norm,tip` up to 60 times per second. |
+
+The launcher writes logs inside `tools/`. Manual runs use the current directory unless you set `--log-file`. Both `--debug` and `--csv` can record drawing coordinates. Review any log before sharing it.
 
 ---
 
 ## Troubleshooting
 
-**Nothing draws at all.** Check `waltopd.log` for `[ready] SEIZED the tablet`. If it says
-`NOT seized`, another process already holds the device. If you started Krita before the
-shim, or forgot the env var, quit Krita (`pkill -x krita`) and use `kritadraw.sh`.
+**Nothing draws at all.** Check `waltopd.log` for `[ready] SEIZED the tablet`. Check the terminal app's Input Monitoring and Accessibility permissions in System Settings.
+If you started Krita before the shim, save your work, quit Krita and use `./kritadraw.sh`.
 
 **"tablet not found".** The shim matches `172f:0031` exactly. Run:
 
@@ -203,7 +193,7 @@ WALTOP model, change `VENDOR`/`PRODUCT` at the top of `waltopd.swift`.
 **Pressure is erratic or double.** You are running with `--no-seize`, so the OS's broken
 events are interleaving with the shim's. Drop the flag.
 
-**"another waltopd is already running".** `pkill -x waltopd` first.
+**"another waltopd is already running".** Quit the previous launcher session or stop the foreground process with Ctrl-C.
 
 **Pressure still 0 in the log.** Look for `[warn] no pressure element bound`. Your unit
 may declare pressure differently; the element cookies are logged at startup as
@@ -229,9 +219,7 @@ validated on any other configuration.**
 
 - Not tested on any other `172f:*` product, or on any rebadged or similar-looking
   tablet. Other models may have different descriptors.
-- Not tested on Apple Silicon (M1 and later): it has not been built or run there. See
-  the compatibility note at the top.
-- Not tested on macOS versions other than 14.8.7.
+- Physical drawing tests on Apple Silicon and other macOS versions are still needed.
 - Not tested with any application other than Krita.
 - Assumes the tablet reports X/Y/pressure at the standard element locations and a
   `0..10000 × 0..6250` area. Other firmware revisions may differ — `--list` and the
@@ -239,22 +227,13 @@ validated on any other configuration.**
 
 ---
 
-## Why not a kext?
+## Design
 
-A kernel extension could rewrite the descriptor (`0x30` → `0x33`) before `IOHIDFamily`
-parses it — the approach Linux's `drivers/hid/hid-waltop.c` takes for several WALTOP
-tablets (that driver does not list `172f:0031`). On macOS that path
-requires SIP disabled and reduced security, and loading any kext can wake dormant
-third-party kexts (this machine has disk-array and boot-geometry kexts present on disk
-but not loaded), risking an unbootable system.
-
-Userspace virtual HID (`IOHIDUserDevice` / CoreHID) would be cleaner still, but requires
-the Apple-granted entitlement `com.apple.developer.hid.virtual.device`, which this
-project does not have.
-
-The userspace shim avoids both problems entirely.
-
----
+The shim reads IOKit elements and posts CoreGraphics events. It leaves the
+USB descriptor, installed drivers and system security settings alone. The
+built-in `--selftest` checks pressure usage matching, device IDs, proximity,
+button states and pressure encoding without posting events. The standalone
+`tools/selftest.swift` diagnostic is different and posts test events.
 
 ## Layout
 

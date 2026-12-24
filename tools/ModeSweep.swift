@@ -101,30 +101,21 @@ func waitForPen(timeout: Double) -> Bool {
 }
 
 func describePressureUsage() -> String {
-    guard let rd = IOHIDDeviceGetProperty(device, kIOHIDReportDescriptorKey as CFString) as? Data else {
-        return "descriptor unavailable"
+    // Ask IOKit for parsed elements. A byte scan misses usages that inherit
+    // a previous page, and can misinterpret report payloads as item tags.
+    guard let elements = IOHIDDeviceCopyMatchingElements(device, nil, 0) as? [IOHIDElement] else {
+        return "elements unavailable"
     }
-    let bytes = [UInt8](rd)
-    var found: [String] = []
-    var i = 0
-    while i < bytes.count {
-        if bytes[i] == 0x05, i + 1 < bytes.count, bytes[i + 1] == 0x0D {
-            var j = i + 2
-            while j < bytes.count, bytes[j] == 0xFE, j + 1 < bytes.count { j += Int(bytes[j + 1]) + 1 }
-            if j < bytes.count, bytes[j] == 0x09, j + 1 < bytes.count {
-                switch bytes[j + 1] {
-                case 0x30: found.append("0x30(X)")
-                case 0x33: found.append("0x33(Pressure)")
-                case 0x34: found.append("0x34(XTilt)")
-                case 0x35: found.append("0x35(YTilt)")
-                default: break
-                }
-            }
+    let names: [UInt32: String] = [0x30: "Tip Pressure", 0x31: "Barrel Pressure",
+        0x32: "In Range", 0x33: "Touch", 0x3D: "X Tilt", 0x3E: "Y Tilt"]
+    var found = Set<String>()
+    for element in elements where IOHIDElementGetUsagePage(element) == 0x0D {
+        let usage = IOHIDElementGetUsage(element)
+        if let name = names[usage] {
+            found.insert(String(format: "0x%02X", usage) + " (\(name))")
         }
-        i += 1
     }
-    let uniq = Array(Set(found)).sorted()
-    return uniq.isEmpty ? "no digitizer axis found" : uniq.joined(separator: ", ")
+    return found.isEmpty ? "no matching digitizer usages" : found.sorted().joined(separator: ", ")
 }
 
 logline("")
@@ -182,7 +173,7 @@ for r in results {
 let winners = results.filter { $0.ok }.map { $0.name }
 logline("")
 if winners.isEmpty {
-    logline("VERDICT: no mode delivers usable pressure. A descriptor-correcting kext is required.")
+    logline("VERDICT: no mode delivers usable pressure. Try the waltopd userspace shim.")
 } else {
     logline("VERDICT: usable pressure in mode(s): \(winners.joined(separator: ", ")) — no kext needed.")
 }
