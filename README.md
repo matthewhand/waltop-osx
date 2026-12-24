@@ -2,7 +2,7 @@
 
 **Pen pressure for the WALTOP Slim Tablet 12.1" (`172f:0031`) on macOS — in userspace, no kext, no SIP changes.**
 
-[Windows 11 version and downloads](https://github.com/matthewhand/waltop-win11)
+[Windows 11 version](https://github.com/matthewhand/waltop-win11) · [Download for Windows](https://github.com/matthewhand/waltop-win11/releases/latest) · [macOS build checks](https://github.com/matthewhand/waltop-osx/actions/workflows/macos.yml)
 
 On the tested Mac, the tablet delivered position and buttons but applications
 received flat pressure. `waltopd` reads the pressure through IOKit and republishes
@@ -12,8 +12,8 @@ it with the rest of the pen state as CoreGraphics tablet events.
 [Testing scope](#testing-scope). No kernel extension involved.
 
 > **Compatibility** — Hands-on testing covered one Intel Mac with macOS 14.
-> The automated checks build the Swift tools and test event encoding without
-> hardware. Drawing with a physical tablet on Apple Silicon remains unverified.
+> Automated checks on Intel and Apple Silicon build the Swift tools and test
+> event encoding. Physical drawing on Apple Silicon remains unverified.
 
 ---
 
@@ -57,7 +57,7 @@ they are used for identification only and will be removed on request. See
 
 ---
 
-## The problem, in two parts
+## How the pen data reaches Krita
 
 ### 1. Pressure reaches IOKit but applications report zero
 
@@ -207,8 +207,9 @@ main display only (`CGMainDisplayID()`). Multi-monitor mapping is not implemente
 
 ## Testing scope
 
-**Everything here was tested on exactly one machine and one tablet. It has not been
-validated on any other configuration.**
+The original hands-on drawing test used one machine and one tablet. The CI
+checks cover compilation, HID usage matching, event encoding, the launcher
+and startup without a tablet. They cannot verify the feel of a physical pen.
 
 | | |
 |---|---|
@@ -251,7 +252,7 @@ waltop-osx/
 └── tools/
     ├── waltopd.swift      the shim (single file; build to `waltopd`)
     ├── selftest.swift     standalone CGEvent delivery probe
-    ├── PressureTap.swift  raw pressure capture from the USB endpoint
+    ├── PressureTap.swift  pressure reported to applications via CoreGraphics
     ├── ModeSwitch.swift   feature-report mode switch probe
     └── ModeSweep.swift    descriptor-capture across modes
 ```
