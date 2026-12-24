@@ -31,7 +31,7 @@ jobs:
           done
           if [[ "$(uname -m)" == x86_64 ]]; then
             swiftc -target arm64-apple-macosx14.0 -O -o "$RUNNER_TEMP/waltopd-arm64" tools/waltopd.swift
-            lipo -verify_arch arm64 "$RUNNER_TEMP/waltopd-arm64"
+            lipo "$RUNNER_TEMP/waltopd-arm64" -verify_arch arm64
           fi
       - name: Check HID usage matching and tablet event encoding
         run: |
