@@ -29,6 +29,10 @@ jobs:
           for file in tools/*.swift; do
             swiftc -O -o "${file%.swift}" "$file"
           done
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            swiftc -target arm64-apple-macosx14.0 -O -o "$RUNNER_TEMP/waltopd-arm64" tools/waltopd.swift
+            lipo -verify_arch arm64 "$RUNNER_TEMP/waltopd-arm64"
+          fi
       - name: Check HID usage matching and tablet event encoding
         run: |
           ./tools/waltopd --selftest
@@ -40,7 +44,7 @@ jobs:
           tmp="$(mktemp -d)"
           echo keep > "$tmp/waltopd-samples.csv"
           if ./tools/waltopd --log-file "$tmp/waltopd.log"; then exit 1; fi
-          grep -F 'tablet not found' "$tmp/waltopd.log"
+          grep -F 'tablet 0x172f:0x0031 not found' "$tmp/waltopd.log"
           grep -x keep "$tmp/waltopd-samples.csv"
           mkdir "$tmp/directory"
           if ./tools/waltopd --log-file "$tmp/directory"; then exit 1; fi
